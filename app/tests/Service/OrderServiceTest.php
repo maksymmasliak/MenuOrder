@@ -13,7 +13,6 @@ use App\Service\PlacedOrder;
 use App\Service\TableUnavailableException;
 use DateTimeImmutable;
 use DateTimeZone;
-use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\DatabaseTestCase;
 use Tests\Support\FrozenClock;
@@ -47,36 +46,15 @@ final class OrderServiceTest extends DatabaseTestCase
 
     public function testPlacesOrderAndReturnsNumberAndTotal(): void
     {
-        // Prepare
-        $tableId = $this->insertDiningTable();
-        $categoryId = $this->insertCategory();
-        $dishA = $this->insertDish($categoryId, priceKopecks: 24500);
-        $dishB = $this->insertDish($categoryId, priceKopecks: 7000);
+        $burger = $this->dish(24500);
+        $fries = $this->dish(7000);
 
-        $service = new OrderService(
-            new DishRepository($this->pdo),
-            new OrderRepository($this->pdo),
-            new DiningTableRepository($this->pdo),
-            new FrozenClock(new DateTimeImmutable('2026-11-26 18:30:00', new DateTimeZone('UTC'))),
-        );
+        $placed = $this->place(['items' => [$this->item($burger, 2), $this->item($fries)]]);
 
-        // Call
-        $placed = $service->place($tableId, [
-            'items' => [
-                ['dishId' => $dishA, 'quantity' => 2],
-                ['dishId' => $dishB, 'quantity' => 1],
-            ],
-        ], str_repeat('a', 64));
-
-        // Check
-        $rows = $this->pdo
-            ->query('SELECT id, total_kopecks FROM orders')
-            ->fetchAll(PDO::FETCH_ASSOC);
-
-        self::assertCount(1, $rows);
-        self::assertSame($rows[0]['id'], $placed->number);
+        $row = $this->orderRow();
+        self::assertSame($row['id'], $placed->number);
         self::assertSame(2 * 24500 + 7000, $placed->totalKopecks);
-        self::assertSame($placed->totalKopecks, $rows[0]['total_kopecks']);
+        self::assertSame($placed->totalKopecks, $row['total_kopecks']);
     }
 
     public function testTotalComesFromDatabaseNotFromRequest(): void
@@ -306,6 +284,8 @@ final class OrderServiceTest extends DatabaseTestCase
         yield 'negative' => [['quantity' => -1]];
         yield 'numeric string' => [['quantity' => '2']];
         yield 'float' => [['quantity' => 2.0]];
+        yield 'bool' => [['quantity' => true]];
+        yield 'huge' => [['quantity' => PHP_INT_MAX]];
         yield 'null' => [['quantity' => null]];
         yield 'missing' => [[]];
     }
@@ -410,6 +390,21 @@ final class OrderServiceTest extends DatabaseTestCase
         );
     }
 
+    public function testReportsMergedQuantityAtFirstValidAppearance(): void
+    {
+        $dish = $this->dish();
+
+        // Index 0 has its own error and is not merged, so 15 + 10 is reported at index 1.
+        self::assertEquals(
+            ['items.0.quantity' => self::MSG_QUANTITY, 'items.1.quantity' => self::MSG_QUANTITY],
+            $this->rejectionErrors(['items' => [
+                ['dishId' => $dish, 'quantity' => 0],
+                $this->item($dish, 15),
+                $this->item($dish, 10),
+            ]]),
+        );
+    }
+
     public function testAcceptsMergedQuantityOf20(): void
     {
         $dish = $this->dish();
@@ -492,6 +487,26 @@ final class OrderServiceTest extends DatabaseTestCase
         self::assertSame($comment, $this->orderRow()['comment']);
     }
 
+    public function testCountsCrlfAsOneCharacterInCommentLength(): void
+    {
+        // 201 characters as sent, 200 after "\r\n" becomes "\n".
+        $comment = str_repeat('я', 100) . "\r\n" . str_repeat('я', 99);
+
+        $this->place($this->payloadWithComment($comment));
+
+        self::assertSame(str_replace("\r\n", "\n", $comment), $this->orderRow()['comment']);
+    }
+
+    public function testStoresHtmlAndQuotesInCommentUnchanged(): void
+    {
+        // Escaping for Telegram is the formatter's job (R9), not the service's.
+        $comment = "<b>Без</b> цибулі & соусу, 'гостро'";
+
+        $this->place($this->payloadWithComment($comment));
+
+        self::assertSame($comment, $this->orderRow()['comment']);
+    }
+
     public function testRejectsCommentLongerThan200Characters(): void
     {
         $this->assertRejected(
@@ -527,9 +542,20 @@ final class OrderServiceTest extends DatabaseTestCase
         yield 'lone carriage return' => ["\r"];
         yield 'null byte' => ["\0"];
         yield 'escape' => ["\x1B"];
+        yield 'delete' => ["\x7F"];
+        yield 'C1 next line' => ["\u{0085}"];
+        yield 'C1 control sequence introducer' => ["\u{009B}"];
+        yield 'line separator' => ["\u{2028}"];
+        yield 'paragraph separator' => ["\u{2029}"];
         yield 'right-to-left override' => ["\u{202E}"];
         yield 'zero-width space' => ["\u{200B}"];
         yield 'byte order mark' => ["\u{FEFF}"];
+    }
+
+    public function testRejectsControlCharacterAtCommentEdge(): void
+    {
+        // trim() would drop a leading tab silently; it must be rejected instead.
+        $this->assertRejected(['comment' => self::MSG_COMMENT], $this->payloadWithComment("\tБез цибулі"));
     }
 
     public function testRejectsInvalidUtf8Comment(): void
@@ -579,6 +605,15 @@ final class OrderServiceTest extends DatabaseTestCase
         $this->assertRejected(
             ['items.0.dishId' => self::MSG_DISH_UNAVAILABLE],
             ['items' => [$this->item($missing)]],
+        );
+    }
+
+    public function testRejectsHugeDishIdAsUnavailable(): void
+    {
+        // Far beyond INT UNSIGNED: must be a validation error, not a database error.
+        $this->assertRejected(
+            ['items.0.dishId' => self::MSG_DISH_UNAVAILABLE],
+            ['items' => [$this->item(PHP_INT_MAX)]],
         );
     }
 

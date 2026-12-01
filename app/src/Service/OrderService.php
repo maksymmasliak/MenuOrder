@@ -28,9 +28,10 @@ final readonly class OrderService
     private const int MAX_QUANTITY = 20;
     private const int MAX_COMMENT_LENGTH = 200;
 
-    // Control (Cc) and format (Cf) characters, except the newline and the
-    // zero-width joiner, which composite emoji are built from.
-    private const string FORBIDDEN_COMMENT_CHARS = '/(?![\n\x{200D}])[\p{Cc}\p{Cf}]/u';
+    // Control (Cc) and format (Cf) characters and the Unicode line and paragraph
+    // separators (Zl, Zp), except the newline, the only allowed line break, and
+    // the zero-width joiner, which composite emoji are built from.
+    private const string FORBIDDEN_COMMENT_CHARS = '/(?![\n\x{200D}])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u';
 
     private const string MSG_ITEMS = 'Додайте від 1 до 30 різних страв';
     private const string MSG_ITEM = 'Некоректна позиція';
@@ -174,7 +175,9 @@ final readonly class OrderService
             return null;
         }
 
-        $comment = trim(str_replace("\r\n", "\n", $raw));
+        // Only spaces and newlines are trimmed: other control characters at the
+        // edges must reach the check below and be rejected, not silently dropped.
+        $comment = trim(str_replace("\r\n", "\n", $raw), " \n");
         if ($comment === '') {
             return null;
         }
@@ -182,7 +185,7 @@ final readonly class OrderService
         // preg_match() returns false on invalid UTF-8, so that is rejected too.
         // Length is checked only on valid UTF-8, where mb_strlen() is meaningful.
         if (preg_match(self::FORBIDDEN_COMMENT_CHARS, $comment) !== 0
-            || mb_strlen($comment) > self::MAX_COMMENT_LENGTH
+            || mb_strlen($comment, 'UTF-8') > self::MAX_COMMENT_LENGTH
         ) {
             $errors['comment'] = self::MSG_COMMENT;
 
